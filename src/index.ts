@@ -18,6 +18,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 // Type-only: declaration-merged subagent/start event.
 import type {} from '@deepseek-ai/dsh-subagent'
+import { installWorkBridge } from './work-bridge.ts'
 import { detectBridgeDuplicate } from './bridge.ts'
 import { readNavigationChoice, type NavigationChoice } from './navigation.ts'
 import { resolveDeviceHome, runHook, type RecallResult, type RunHookOptions } from './recall.ts'
@@ -139,6 +140,7 @@ export async function injectNavigation(
 }
 
 export function apply(ctx: Context, config: Config): void {
+  installWorkBridge(ctx)
   const deviceHome = config.deviceHome ?? ''
   const timeoutMs = config.timeoutMs ?? 5000
   let last: RecallObservation | undefined

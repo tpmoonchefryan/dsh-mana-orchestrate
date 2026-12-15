@@ -7,7 +7,7 @@ import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { StatusCard } from './status-card.ts'
-import { createElement, useEffect, useState } from 'react'
+import { createElement, useEffect, useState, useSyncExternalStore } from 'react'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
@@ -101,9 +101,10 @@ export function workLabel(item: WorkItem): string {
 }
 
 function WorkList({ source, signal }: { source: WorkSource, signal: AbortSignal }) {
-  const [items, setItems] = useState<readonly WorkItem[]>([])
-  useEffect(() => observeWork(source, signal, setItems), [source, signal])
-  if (!items.length || signal.aborted) return null
+  const [result, setResult] = useState<{ source: WorkSource, items: readonly WorkItem[] }>()
+  useEffect(() => observeWork(source, signal, items => setResult({ source, items })), [source, signal])
+  if (result?.source !== source || !result.items.length || signal.aborted) return null
+  const { items } = result
   return createElement('ul', { 'aria-label': '相关工单' }, items.map(item =>
     createElement('li', { key: item.key },
       createElement('strong', null, workLabel(item)),
@@ -121,21 +122,174 @@ interface SidebarServices {
   }
 }
 
+interface Capability { sessionId: string, capability: string, expires: number }
+interface Selection {
+  getSnapshot(): { key?: string }
+  subscribe(listener: () => void): () => void
+}
+
+function post(payload: object, signal: AbortSignal) {
+  return fetch('/mana-orchestrate/sidebar', {
+    method: 'POST', cache: 'no-store', credentials: 'same-origin', mode: 'same-origin',
+    redirect: 'error', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload), signal,
+  })
+}
+
+function readSource(row: Capability): WorkSource {
+  return {
+    sessionId: row.sessionId,
+    subscribe(publish) {
+      let request: AbortController | undefined
+      let timer: number | undefined
+      function pause() {
+        window.clearTimeout(timer)
+        request?.abort()
+        publish({ status: 'hidden' })
+      }
+      async function refresh() {
+        if (document.hidden || row.expires <= Date.now()) return
+        request = new AbortController()
+        const lifetime = request.signal
+        const signal = AbortSignal.any([lifetime, AbortSignal.timeout(15000)])
+        try {
+          const response = await post({ type: 'read', capability: row.capability }, signal)
+          const value = response.ok ? await response.json() : { status: 'hidden' }
+          if (signal.aborted || row.expires <= Date.now()) return
+          publish(value)
+          if (value.status === 'ready') timer = window.setTimeout(refresh, 4000)
+        } catch {
+          if (!lifetime.aborted) publish({ status: 'hidden' })
+        }
+      }
+      function visibility() {
+        pause()
+        void refresh()
+      }
+      document.addEventListener('visibilitychange', visibility)
+      void refresh()
+      return () => {
+        document.removeEventListener('visibilitychange', visibility)
+        pause()
+      }
+    },
+  }
+}
+
+// A single private response stream carries only capability changes, never work
+// data. Each rotation replaces the source, aborting any previous visible read.
+function pairBrowser(update: (rows: Capability[]) => void, cycle: () => void) {
+  const lifetime = new AbortController()
+  let active = false
+  async function pair() {
+    if (location.hash !== '#mana-pair') return
+    history.replaceState(history.state, '', location.pathname + location.search)
+    if (active) return cycle()
+    if (location.hostname !== '127.0.0.1' || location.protocol !== 'http:' || window.top !== window) return
+    active = true
+    try {
+      const available = await post({ type: 'available' }, lifetime.signal)
+      if (available.status !== 204 || lifetime.signal.aborted) return
+      const code = window.prompt('输入本机 Einzbern 终端显示的一次性配对码')
+      if (!code || !/^[a-f0-9]{64}$/.test(code)) return
+      const response = await post({ type: 'pair', code }, lifetime.signal)
+      if (!response.ok || !response.body || response.headers.get('content-type') !== 'application/x-ndjson') return
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+      let buffer = ''
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done || lifetime.signal.aborted) break
+        const lines = (buffer + value).split('\n')
+        buffer = lines.pop() ?? ''
+        for (const line of lines) update(JSON.parse(line))
+      }
+    } catch { /* Disconnect and disposal both invalidate all display grants. */ }
+    finally {
+      active = false
+      if (!lifetime.signal.aborted) update([])
+    }
+  }
+  window.addEventListener('hashchange', pair)
+  void pair()
+  return () => {
+    window.removeEventListener('hashchange', pair)
+    lifetime.abort()
+  }
+}
+
 export function registerWorkSidebar(ctx: ClientContext, source?: WorkSource): void {
   const id = 'dsh-mana-orchestrate'
   const name = 'sidebar.right.pane.tab'
   const title = () => '相关工单'
-  function Body({ sessionId, useTabInfo }: TabProps) {
-    const { tab } = useTabInfo()
-    if (!source || !sessionId || sessionId !== source.sessionId || !tab.visible || tab.signal.aborted) return null
-    return createElement(WorkList, { key: sessionId, source, signal: tab.signal })
-  }
-  ctx.inject(['sidebarRightTabs', 'slots'], scope => {
-    const { sidebarRightTabs, slots } = scope as unknown as SidebarServices
-    scope.effect(() => sidebarRightTabs.register({
-      id, kind: 'mana-work', title,
-      guide: source ? [{ id: 'work', order: 100, title }] : [],
-    }), 'mana work tab')
+  ctx.inject(['sidebarRightTabs', 'slots', 'uiSession', 'uiWorkspace'], scope => {
+    const { sidebarRightTabs, slots, uiSession, uiWorkspace } = scope as unknown as SidebarServices & {
+      uiWorkspace: { openSession(id: string): void }
+      uiSession?: { adapter: { current: Selection } }
+    }
+    const current = uiSession?.adapter.current
+    const listeners = new Set<() => void>()
+    const subscribe = (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    }
+    let selected = source
+    const snapshot = () => selected
+    function Body({ sessionId, useTabInfo }: TabProps) {
+      const { tab } = useTabInfo()
+      const binding = current ? useSyncExternalStore(subscribe, snapshot) : source
+      if (!binding || !sessionId || sessionId !== binding.sessionId || !tab.visible || tab.signal.aborted) return null
+      return createElement(WorkList, { key: sessionId, source: binding, signal: tab.signal })
+    }
+    scope.effect(() => {
+      const register = () => sidebarRightTabs.register({
+        id, kind: 'mana-work', title,
+        guide: selected ? [{ id: 'work', order: 100, title }] : [],
+      })
+      let dispose = register()
+      if (!current || typeof window === 'undefined') return dispose
+      let rows: Capability[] = []
+      let previous: string | undefined
+      let timer: number | undefined
+      function sync() {
+        window.clearTimeout(timer)
+        const key = current?.getSnapshot().key
+        const row = rows.find(r => r.sessionId === key && r.expires > Date.now())
+        if (row) timer = window.setTimeout(sync, Math.min(2147483647, row.expires - Date.now()))
+        if (row?.capability === previous) return
+        const wasAvailable = !!selected
+        previous = row?.capability
+        selected = row && readSource(row)
+        listeners.forEach(notify => notify())
+        if (wasAvailable !== !!selected) {
+          dispose()
+          dispose = register()
+        }
+      }
+      const unsubscribe = current.subscribe(sync)
+      function cycle() {
+        const available = rows.filter(row => row.expires > Date.now())
+        const index = available.findIndex(row => row.sessionId === current?.getSnapshot().key)
+        const next = available[(index + 1) % available.length]
+        if (next) uiWorkspace.openSession(next.sessionId)
+      }
+      let opened = false
+      const disconnect = pairBrowser(value => {
+        rows = value
+        sync()
+        if (!opened && rows.length) {
+          opened = true
+          uiWorkspace.openSession(rows[0]!.sessionId)
+        }
+      }, cycle)
+      return () => {
+        unsubscribe()
+        disconnect()
+        window.clearTimeout(timer)
+        selected = undefined
+        listeners.forEach(notify => notify())
+        dispose()
+      }
+    }, 'mana work tab')
     scope.effect(() => slots.inject(name, () => slots.register({ name, key: id }, Body)), 'mana work body')
   })
 }
