@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { realpathSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
 
@@ -8,7 +9,9 @@ const path = '/mana-orchestrate/sidebar'
 const token = /^[a-f0-9]{64}$/
 interface Peer { principal: { kind: string }, signal: AbortSignal }
 interface Session { header: { id: string, cwd: string } }
+interface Workspace { id: string, path: string, sessionIds: readonly string[] }
 interface Host {
+  workspaceRegistry: { create(path: string): Promise<Workspace>, list(): Workspace[], get(id: string): Workspace | undefined }
   webServer: {
     host: string, port: number, protocol: string
     register(route: {
@@ -17,12 +20,13 @@ interface Host {
     }): () => void
   }
   sessions: { list(): Session[], get(id: string): Session | undefined }
-  sessionController: { create(input: { cwd: string }): Promise<{ sessionId: string }> }
+  sessionController: { create(input: { workspaceId: string }): Promise<{ sessionId: string }> }
 }
 interface Grant {
   handle: string
   cwd: string
   expires: number
+  workspaceId?: string
   session?: Session
   sessionId?: string
   bound?: boolean
@@ -42,14 +46,14 @@ interface Message {
 
 export function installWorkBridge(ctx: Context) {
   if (!process.connected || !process.send) return
-  ctx.inject(['webServer', 'sessionController', 'sessions'], scope => {
+  ctx.inject(['webServer', 'sessionController', 'sessions', 'workspaceRegistry'], scope => {
     scope.effect(() => startBridge(scope as unknown as Host), 'mana work controller')
   })
 }
 
 // The launcher owns all business authorization. This process only maps its
 // private handles onto newly created live sessions and one browser login.
-export function startBridge({ webServer, sessions, sessionController }: Host) {
+export function startBridge({ webServer, sessions, sessionController, workspaceRegistry }: Host) {
   const parent = process.ppid
   const grants = new Map<string, Grant>()
   const seen = new Set<string>()
@@ -67,9 +71,20 @@ export function startBridge({ webServer, sessions, sessionController }: Host) {
     process.send?.({ channel, type, ...fields }, (error: Error | null) => { if (error) stop() })
   }
   function valid(grant: Grant) {
-    return live() && grants.get(grant.handle) === grant && grant.expires > Date.now()
-      && (!grant.session || (grant.session.header.id === grant.sessionId
-        && grant.session.header.cwd === grant.cwd && sessions.get(grant.session.header.id) === grant.session))
+    if (!live() || grants.get(grant.handle) !== grant || !(grant.expires > Date.now())) return false
+    try {
+      if (!isAbsolute(grant.cwd) || realpathSync.native(grant.cwd) !== grant.cwd
+        || !statSync(grant.cwd).isDirectory()) return false
+      const { workspaceId, session, sessionId } = grant
+      if (!workspaceId) return !session
+      const workspace = workspaceRegistry.get(workspaceId)
+      const all = workspaceRegistry.list()
+      if (!workspace || workspace.id !== workspaceId || workspace.path !== grant.cwd
+        || !all.includes(workspace) || all.some(w => w !== workspace && (w.path === grant.cwd || w.id === workspaceId))) return false
+      return !session || (!!sessionId && session.header.id === sessionId && session.header.cwd === grant.cwd
+        && sessions.get(sessionId) === session && workspace.sessionIds.includes(sessionId)
+        && !all.some(w => w !== workspace && w.sessionIds.includes(sessionId)))
+    } catch { return false }
   }
   function paired() {
     return browser && !browser.peer.signal.aborted && !browser.stream.destroyed && live()
@@ -95,9 +110,13 @@ export function startBridge({ webServer, sessions, sessionController }: Host) {
   }
   async function create(grant: Grant) {
     try {
-      if (!valid(grant) || !isAbsolute(grant.cwd)) return remove(grant)
+      if (!valid(grant)) return remove(grant)
+      // DSH create is idempotent by canonical directory, including concurrent calls.
+      const workspace = await workspaceRegistry.create(grant.cwd)
+      const workspaceId = grant.workspaceId = workspace.id
+      if (!workspaceId || !valid(grant) || workspaceRegistry.get(workspaceId) !== workspace) return remove(grant)
       const before = new Set(sessions.list().map(s => s.header.id))
-      const { sessionId } = await sessionController.create({ cwd: grant.cwd })
+      const { sessionId } = await sessionController.create({ workspaceId })
       const session = sessions.get(sessionId)
       if (!sessionId || !session || before.has(sessionId)
         || [...grants.values()].some(g => g.sessionId === sessionId)) return remove(grant)
@@ -182,7 +201,11 @@ export function startBridge({ webServer, sessions, sessionController }: Host) {
       }
       if (type !== 'read' || !paired() || browser?.peer !== peer || typeof capability !== 'string') return deny()
       const grant = [...grants.values()].find(g => g.capability === capability)
-      if (!grant || !valid(grant)) return deny()
+      if (!grant) return deny()
+      if (!valid(grant)) {
+        remove(grant)
+        return deny()
+      }
       const requestId = randomUUID()
       pending.set(requestId, { grant, response: res })
       res.once('close', () => pending.delete(requestId))

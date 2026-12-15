@@ -20,6 +20,14 @@ if (process.argv.includes('--fixture')) {
   const address = server.address()
   assert.ok(address && typeof address === 'object')
   const session = { header: { id: sessionId, cwd: '/' } }
+  const mode = process.argv[3]
+  const workspace = { id: 'native', path: '/', sessionIds: [] as string[] }
+  let present = true
+  process.on('message', (message: string) => {
+    if (message === 'delete') present = false
+    if (message === 'detach') workspace.sessionIds.length = 0
+    if (message === 'move') workspace.path = '/tmp'
+  })
   startBridge({
     webServer: { host, protocol: 'http:', port: address.port, register(route) {
       assert.equal(route.auth, 'required')
@@ -28,11 +36,41 @@ if (process.argv.includes('--fixture')) {
       })
       return () => { server.close() }
     } },
-    sessions: { list: () => [], get: () => session },
-    sessionController: { async create() { return { sessionId } } },
+    workspaceRegistry: {
+      async create(path) {
+        assert.equal(path, '/')
+        return workspace
+      },
+      get: id => present && workspace.id === id ? workspace : undefined,
+      list: () => mode === 'duplicate' ? [workspace, { ...workspace, id: 'second' }] : present ? [workspace] : [],
+    },
+    sessions: { list: () => mode === 'reuse' ? [session] : [], get: () => session },
+    sessionController: { async create(input) {
+      assert.deepEqual(input, { workspaceId: 'native' })
+      if (mode !== 'missing') workspace.sessionIds.push(sessionId)
+      return { sessionId }
+    } },
   })
   process.send?.({ port: address.port })
 } else {
+  for (const mode of ['duplicate', 'missing', 'reuse', 'delete', 'detach', 'move']) {
+    test('reject invalid workspace session ownership on ' + mode, { timeout: 5000 }, async t => {
+      const child = fork(new URL(import.meta.url), ['--fixture', mode], { execArgv: [] })
+      t.after(() => { child.kill() })
+      const messages = on(child, 'message')
+      const next = async () => (await messages.next()).value![0]
+      assert.equal((await next()).type, 'ready')
+      await next()
+      child.send({ channel, type: 'create', handle, cwd: '/', expiresAt })
+      if (['delete', 'detach', 'move'].includes(mode)) {
+        assert.equal((await next()).type, 'created')
+        child.send({ channel, type: 'bound', handle, sessionId })
+        child.send(mode)
+      }
+      assert.deepEqual(await next(), { channel, type: 'failed', handle })
+    })
+  }
+
   test('fork IPC, native session check, browser pairing, renewal and revocation', { timeout: 8000 }, async t => {
     const child = fork(new URL(import.meta.url), ['--fixture'], { execArgv: [] })
     t.after(() => { child.kill() })
