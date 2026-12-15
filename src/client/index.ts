@@ -34,12 +34,12 @@ export function apply(ctx: ClientContext): void {
     }, StatusCard))
     return
   }
-  ctx.slots.register({
+  ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay',
     id: 'mana-orchestrate-status-card',
     order: -100,
     registrant: 'dsh-mana-orchestrate',
-  }, StatusCard)
+  }, StatusCard)), 'mana status overlay')
 }
 
 // DSH 0.3 session slot contract. Keep the service optional on 0.1 hosts.

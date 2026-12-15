@@ -10,7 +10,7 @@ const hooks = registerHooks({
       : next(specifier, context)
   },
 })
-const { observeWork, registerWorkSidebar, workLabel } = await import('../src/client/index.ts')
+const { apply, observeWork, registerWorkSidebar, workLabel } = await import('../src/client/index.ts')
 hooks.deregister()
 
 type Source = Parameters<typeof observeWork>[0]
@@ -101,4 +101,33 @@ test('native tab has no guide entry or data without a binding and gates mismatch
   controller.abort()
   assert.equal(render('a', true), null)
   dispose.reverse().forEach(stop => stop())
+})
+
+test('wait for shell.overlay when the layout starts late or is absent', () => {
+  const registrations: string[] = []
+  const effects: (() => void)[] = []
+  let mount!: () => () => void
+  const ctx = {
+    inject() {}, // No sidebar service on legacy hosts.
+    effect(setup: () => () => void) { effects.push(setup()) },
+    slots: {
+      spec() { return undefined },
+      inject(name: string, setup: () => () => void) {
+        assert.equal(name, 'shell.overlay')
+        mount = setup
+        return () => {}
+      },
+      register(def: { id: string }) {
+        registrations.push(def.id)
+        return () => { registrations.pop() }
+      },
+    },
+  }
+  apply(ctx as unknown as Parameters<typeof apply>[0])
+  assert.equal(registrations.length, 0)
+  const unmount = mount()
+  assert.deepEqual(registrations, ['mana-orchestrate-status-card'])
+  unmount()
+  effects.forEach(stop => stop())
+  assert.equal(registrations.length, 0)
 })
