@@ -1,6 +1,6 @@
 {
   "name": "dsh-mana-orchestrate",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Mana Orchestrate for DeepSeek Harness: runs the installed Einzbern hook on each step and injects recalled project memory as mana-orchestrate context.",
   "author": "tpmoonchefryan",
   "license": "Apache-2.0",
