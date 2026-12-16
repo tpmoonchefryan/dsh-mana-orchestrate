@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { basename, dirname, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { transform } from 'lightningcss'
 import type { UserConfig } from 'tsdown'
 
@@ -29,21 +29,25 @@ function styleInjectionModule(fileId: string, source: string, classMap: Readonly
 }
 
 function cssModulesPlugin() {
+  const root = process.cwd()
   return {
     name: 'dsh-tcrn-css-modules-inline',
     resolveId(source: string, importer: string | undefined) {
       if (!source.endsWith('.module.css')) return null
       const fileId = importer === undefined ? resolve(source) : resolve(dirname(importer), source)
-      return `${CSS_VIRTUAL_PREFIX}${fileId}${CSS_VIRTUAL_SUFFIX}`
+      const name = relative(root, fileId).split(sep).join('/')
+      if (isAbsolute(name) || name.startsWith('../')) throw new Error('CSS module outside project')
+      return `${CSS_VIRTUAL_PREFIX}${name}${CSS_VIRTUAL_SUFFIX}`
     },
     async load(this: CssModulePluginContext, virtualId: string) {
       if (!virtualId.startsWith(CSS_VIRTUAL_PREFIX) || !virtualId.endsWith(CSS_VIRTUAL_SUFFIX)) return null
-      const fileId = virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+      const name = virtualId.slice(CSS_VIRTUAL_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+      const fileId = resolve(root, name)
       if (!existsSync(fileId)) return null
       this.addWatchFile(fileId)
       const source = await readFile(fileId)
       const result = transform({
-        filename: fileId,
+        filename: name,
         code: source,
         cssModules: { pattern: '[hash]_[local]' },
         minify: true,
@@ -52,7 +56,7 @@ function cssModulesPlugin() {
       for (const [local, value] of Object.entries(result.exports ?? {}) as Array<[string, { name: string }]>) {
         classMap[local] = value.name
       }
-      return styleInjectionModule(fileId, result.code.toString(), classMap)
+      return styleInjectionModule(name, result.code.toString(), classMap)
     },
   }
 }
