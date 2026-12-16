@@ -133,3 +133,15 @@ if (process.argv.includes('--fixture')) {
     await reader.cancel()
   })
 }
+
+test('combined profile never registers legacy model events', async () => {
+  const { apply } = await import('../src/index.ts')
+  const previous = process.env.EINZBERN_DSH_WEB
+  try {
+    process.env.EINZBERN_DSH_WEB = 'combined'
+    apply({ inject() {}, on() { assert.fail('legacy event') } } as never, {})
+  } finally {
+    if (previous === undefined) delete process.env.EINZBERN_DSH_WEB
+    else process.env.EINZBERN_DSH_WEB = previous
+  }
+})

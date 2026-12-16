@@ -141,6 +141,8 @@ export async function injectNavigation(
 
 export function apply(ctx: Context, config: Config): void {
   installWorkBridge(ctx)
+  // Dedicated web profiles leave all model-facing hooks to the official bridge.
+  if (process.env.EINZBERN_DSH_WEB === "combined") return
   const deviceHome = config.deviceHome ?? ''
   const timeoutMs = config.timeoutMs ?? 5000
   let last: RecallObservation | undefined
