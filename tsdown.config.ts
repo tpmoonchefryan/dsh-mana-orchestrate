@@ -24,7 +24,7 @@ function styleInjectionModule(fileId: string, source: string, classMap: Readonly
     '  tag.textContent = css;',
     '  document.head.appendChild(tag);',
     '}',
-    `export default ${JSON.stringify(classMap)};`,
+    `export default ${JSON.stringify(classMap, Object.keys(classMap).sort())};`,
   ].join('\n')
 }
 
